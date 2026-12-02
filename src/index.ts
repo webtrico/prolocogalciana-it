@@ -185,9 +185,15 @@ function notFoundRedirectTarget(url: URL, setting: string | undefined, method: s
 function withSecurityHeaders(response: Response, request?: Request): Response {
   const headers = new Headers(response.headers)
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v)
+  // No canonical in a header. It used to name the URL itself on every HTML
+  // page, which contradicted the page's own <link rel="canonical"> wherever
+  // the two differ - the canonical network (a drop points at its mother
+  // site), switch_indexed_page and the subdomain mirror - and Google may
+  // ignore both signals when they disagree. The page's tag is the canonical.
   if (request && (response.headers.get('Content-Type') ?? '').includes('text/html')) {
-    const u = new URL(request.url)
-    headers.set('Link', `<${u.origin}${u.pathname}>; rel="canonical"`)
+    // The workers.dev copy of the site: the whole site again on a host the
+    // whole network shares. Kept for previews, never for indexing.
+    if (new URL(request.url).hostname.endsWith('.workers.dev')) headers.set('X-Robots-Tag', 'noindex, nofollow')
   }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
@@ -385,6 +391,43 @@ function injectBeacon(response: Response, url: URL, env: { TOPLIST_ADMIN?: strin
 // SEOs author pages with: <div data-toplist></div> (or with explicit country)
 // and the toplist appears server-side. Output is per-domain randomised by
 // toplist-edge so this site's HTML doesn't fingerprint with sibling sites.
+// The widget where a page has none. A content page about casinos or betting
+// that carries no [data-toplist] earns nothing from its visitors: 175 sites
+// were like that in December 2026, some for over a hundred days, because the
+// ranking was static prose or had been lost in an edit. The worker puts the
+// placeholder after the first paragraph under the H1 (the spot fixPage uses
+// for the contents box), and injectToplist below fills it with the live
+// ranking. Only a page that is about gambling (four mentions, one of them
+// casino, betting or bookmaker): a helper site about restaurants or
+// Montessori is never given a casino list. Off for a page with
+// <meta name="toplist" content="off">, for a site with TOPLIST_FALLBACK=off.
+const GAMBLING_WORDS = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|betting|slot\w*|bonus|paris sportifs?|jeux d'argent|giochi|roulette|blackjack|poker)\b/gi
+const GAMBLING_CORE = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|paris sportifs?)\b/i
+async function addToplistFallback(response: Response, request: Request, env: { TOPLIST_FALLBACK?: string }): Promise<Response> {
+  if (response.status !== 200 || (env.TOPLIST_FALLBACK ?? '').trim().toLowerCase() === 'off') return response
+  const ct = response.headers.get('Content-Type') ?? ''
+  if (!ct.includes('text/html')) return response
+  const path = new URL(request.url).pathname
+  if (/^\/(vai|go|aller|api|admin)\//.test(path)) return response
+  const buf = await response.arrayBuffer()
+  const headers = new Headers(response.headers)
+  headers.delete('Content-Length')
+  const again = (body: ArrayBuffer | string) => new Response(body, { status: response.status, statusText: response.statusText, headers })
+  if (buf.byteLength === 0 || buf.byteLength > 2000000) return again(buf)
+  let html: string
+  try { html = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(buf) } catch { return again(buf) }
+  if (/data-toplist/i.test(html) || /<meta[^>]+name=["']toplist["'][^>]+content=["']off["']/i.test(html)) return again(html)
+  const text = html.replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<[^>]+>/g, ' ')
+  const hits = (text.match(GAMBLING_WORDS) ?? []).length
+  if (hits < 4 || !GAMBLING_CORE.test(text)) return again(html)
+  const h1 = html.search(/<\/h1\s*>/i)
+  if (h1 < 0) return again(html)
+  const pEnd = html.slice(h1).search(/<\/p\s*>/i)
+  if (pEnd < 0) return again(html)
+  const at = h1 + pEnd + html.slice(h1 + pEnd).indexOf('>') + 1
+  return again(html.slice(0, at) + '\n<div data-toplist="" data-toplist-auto=""></div>\n' + html.slice(at))
+}
+
 async function injectToplist(
   response: Response,
   request: Request,
@@ -413,7 +456,8 @@ async function injectToplist(
     // data-toplist-font="host". Already validated to a hex / the word host.
     if (host) renderUrl += host
     try {
-      const r = await fetch(renderUrl, { cf: { cacheTtl: 300, cacheEverything: true } })
+      // A slow edge must not hold the whole page back: the widget gives up after 2.5 s.
+      const r = await fetch(renderUrl, { cf: { cacheTtl: 300, cacheEverything: true }, signal: AbortSignal.timeout(2500) })
       if (!r.ok) { cache.set(key, ''); return '' }
       const html = await r.text()
       cache.set(key, html)
@@ -529,13 +573,24 @@ async function handleCloak(
       cf: { cacheTtl: 300, cacheEverything: true },
     })
   } catch {
-    return new Response('Upstream unavailable', { status: 502, headers: { 'Content-Type': 'text/plain' } })
+    brandRes = new Response(null, { status: 502 })
+  }
+  // The edge out of breath (a 5xx, or a 429) is not a brand that does not
+  // exist: the visitor goes through the edge's own /go/ link, which falls back
+  // to the market's number one, instead of a dead "Not found" page.
+  if (!brandRes.ok && (brandRes.status >= 500 || brandRes.status === 429)) {
+    return new Response(null, { status: 302, headers: { Location: `${edgeBase}/go/${country}/${encodeURIComponent(slug)}`, 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' } })
   }
   if (!brandRes.ok) {
-    return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain' } })
+    return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain', 'X-Robots-Tag': 'noindex, nofollow' } })
   }
-  const data = await brandRes.json<{ brand?: { affiliate_url?: string } }>()
+  const data = await brandRes.json<{ brand?: { affiliate_url?: string; slug?: string } }>()
   const target = data.brand?.affiliate_url
+  // The brand the visitor actually goes to: an unknown, linkless or lost
+  // brand resolves to the market's number one, and the click is that brand's.
+  // Logged under the slug asked for, /api/click dropped it (not in the
+  // catalogue) or credited a brand that sent the visitor nowhere.
+  const clickedSlug = String(data.brand?.slug ?? slug)
   if (!target) {
     return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain' } })
   }
@@ -564,7 +619,7 @@ async function handleCloak(
   // Now every click is logged and carries its verdict. Recording a bot as a bot
   // beats not recording it: the raw count stays auditable, and "no clicks" and
   // "all of them automated" stop looking identical.
-  ctx.waitUntil(logClick(edgeBase, request, url, country, slug, isBotRequest(request)))
+  ctx.waitUntil(logClick(edgeBase, request, url, country, clickedSlug, isBotRequest(request)))
 
   return new Response(null, {
     status: 302,
@@ -2872,7 +2927,8 @@ export default {
         }
       }
       const withCss = await fixCssResponse(assetResponse, env)
-      const withToplist = await injectToplist(withCss, request, env)
+      const withWidget = await addToplistFallback(withCss, request, env)
+      const withToplist = await injectToplist(withWidget, request, env)
       // The edge SEO fixes, after the toplist is in the page (its links and
       // images are fixed too) and before the mirror, robots and beacon passes.
       const withFixes = await fixPage(withToplist, request, env)
