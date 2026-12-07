@@ -411,24 +411,94 @@ function injectBeacon(response: Response, url: URL, env: { TOPLIST_ADMIN?: strin
 // SEOs author pages with: <div data-toplist></div> (or with explicit country)
 // and the toplist appears server-side. Output is per-domain randomised by
 // toplist-edge so this site's HTML doesn't fingerprint with sibling sites.
+// The site's own toplist settings, set by anyone on the team on Raptor's site
+// page or with the site_toplist tool, and served by toplist-edge /site/:host:
+// mode (auto: the rules below; on: every gambling page, one-brand pages too;
+// off: no automatic toplist), the look (theme, bg, accent, font, limit), and
+// the site's group in the one-brand test (ab: toplist or none). Kept five
+// minutes in the isolate and at the edge; when it cannot be read the automatic
+// rules apply, so a slow edge never changes what a page shows.
+interface SiteToplist { mode?: string; theme?: string; bg?: string; accent?: string; font?: string; limit?: string; ab?: string | null }
+const siteToplistMemo = new Map<string, { at: number; cfg: SiteToplist | null }>()
+async function siteToplist(hostname: string, env: { TOPLIST_EDGE?: string }): Promise<SiteToplist | null> {
+  const host = hostname.toLowerCase().replace(/^www\./, '')
+  const hit = siteToplistMemo.get(host)
+  if (hit && Date.now() - hit.at < 300000) return hit.cfg
+  let cfg: SiteToplist | null = null
+  try {
+    const edgeBase = (env.TOPLIST_EDGE ?? DEFAULT_TOPLIST_EDGE).replace(/\/+$/, '')
+    const r = await fetch(edgeBase + '/site/' + encodeURIComponent(host), { cf: { cacheTtl: 300, cacheEverything: true }, signal: AbortSignal.timeout(1500) })
+    if (r.ok) cfg = await r.json() as SiteToplist
+  } catch { cfg = null }
+  siteToplistMemo.set(host, { at: Date.now(), cfg })
+  return cfg
+}
+
+// The page's own look, so the automatic toplist sits in it instead of on top
+// of it: the background and accent colours its stylesheet declares (custom
+// properties like --bg / --c-primary, or the body background), read from the
+// page's inline styles and its first stylesheet of its own. Light or dark
+// follows the background. Kept per stylesheet for five minutes.
+const lookMemo = new Map<string, { at: number; css: string }>()
+const HEXRE = '#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\\b'
+function luminance(h: string): number {
+  const v = h.length === 3 ? h.split('').map((c) => c + c).join('') : h
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16) / 255)
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+async function pageLook(html: string, url: URL, env: { ASSETS?: Fetcher }): Promise<{ theme?: string; bg?: string; accent?: string }> {
+  let css = Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi), (m) => m[1]).join('\n')
+  const link = /<link\b[^>]*rel=["']?stylesheet["']?[^>]*>/i.exec(html)
+  const href = link ? (/href=["']([^"']+)["']/i.exec(link[0]) ?? [])[1] : ''
+  if (href && env.ASSETS) {
+    try {
+      const u = new URL(href, url)
+      if (u.hostname === url.hostname) {
+        const key = u.hostname + u.pathname
+        const hit = lookMemo.get(key)
+        if (hit && Date.now() - hit.at < 300000) css += '\n' + hit.css
+        else {
+          const r = await env.ASSETS.fetch(new Request(u.origin + u.pathname))
+          const t = r.ok ? (await r.text()).slice(0, 300000) : ''
+          lookMemo.set(key, { at: Date.now(), css: t })
+          css += '\n' + t
+        }
+      }
+    } catch { /* inline styles only */ }
+  }
+  const pick = (re: RegExp) => { const m = re.exec(css); return m ? m[1].toLowerCase() : '' }
+  const bg = pick(new RegExp('--(?:c-)?(?:bg|background|page-bg|bg-color|color-bg|surface-bg)\\s*:\\s*' + HEXRE, 'i'))
+    || pick(new RegExp('(?:^|[}\\s,])(?:body|html|:root)\\s*\\{[^}]*?background(?:-color)?\\s*:\\s*' + HEXRE, 'i'))
+  const accent = pick(new RegExp('--(?:c-)?(?:primary|accent|brand|color-primary|main-color)\\s*:\\s*' + HEXRE, 'i'))
+  const out: { theme?: string; bg?: string; accent?: string } = {}
+  if (bg) { out.bg = bg; out.theme = luminance(bg) > 0.4 ? 'light' : 'dark' }
+  if (accent) out.accent = accent
+  return out
+}
+
 // The widget where a page has none. A content page about casinos or betting
 // that carries no [data-toplist] earns nothing from its visitors: 175 sites
 // were like that in December 2026, some for over a hundred days, because the
 // ranking was static prose or had been lost in an edit. The worker puts the
 // placeholder after the first paragraph under the H1 (the spot fixPage uses
 // for the contents box), and injectToplist below fills it with the live
-// ranking. Only a page that is about gambling (four mentions, one of them
-// casino, betting or bookmaker): a helper site about restaurants or
-// Montessori is never given a casino list. Off for a page with
-// <meta name="toplist" content="off">, for a site with TOPLIST_FALLBACK=off.
+// ranking, in the page's own colours and font. Only a page that is about
+// gambling (four mentions, one of them casino, betting or bookmaker): a helper
+// site about restaurants or Montessori is never given a casino list.
+//
+// A page about one brand (a monobrand or a brand mirror: every affiliate link
+// goes to the same brand, or its schema is about a Brand) gets it only when
+// its site is in the shown group of the one-brand test, or the site is
+// switched on. Off for a page with <meta name="toplist" content="off">, for a
+// site switched off on Raptor, and for a site with TOPLIST_FALLBACK=off.
 const GAMBLING_WORDS = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|betting|slot\w*|bonus|paris sportifs?|jeux d'argent|giochi|roulette|blackjack|poker)\b/gi
 const GAMBLING_CORE = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|paris sportifs?)\b/i
-async function addToplistFallback(response: Response, request: Request, env: { TOPLIST_FALLBACK?: string }): Promise<Response> {
+async function addToplistFallback(response: Response, request: Request, env: { TOPLIST_FALLBACK?: string; TOPLIST_EDGE?: string; ASSETS?: Fetcher }): Promise<Response> {
   if (response.status !== 200 || (env.TOPLIST_FALLBACK ?? '').trim().toLowerCase() === 'off') return response
   const ct = response.headers.get('Content-Type') ?? ''
   if (!ct.includes('text/html')) return response
-  const path = new URL(request.url).pathname
-  if (/^\/(vai|go|aller|api|admin)\//.test(path)) return response
+  const url = new URL(request.url)
+  if (/^\/(vai|go|aller|api|admin)\//.test(url.pathname)) return response
   const buf = await response.arrayBuffer()
   const headers = new Headers(response.headers)
   headers.delete('Content-Length')
@@ -444,8 +514,25 @@ async function addToplistFallback(response: Response, request: Request, env: { T
   if (h1 < 0) return again(html)
   const pEnd = html.slice(h1).search(/<\/p\s*>/i)
   if (pEnd < 0) return again(html)
+  const cfg = await siteToplist(url.hostname, env)
+  if (cfg?.mode === 'off') return again(html)
+  const slugs = new Set(Array.from(html.matchAll(/href=["'](?:https?:\/\/[^"'\/]+)?\/(?:vai|go|aller)\/([a-z0-9][a-z0-9-]*)/gi), (m) => m[1].toLowerCase()))
+  const oneBrand = slugs.size === 1 || /"about"\s*:\s*\{\s*"@type"\s*:\s*"Brand"/.test(html)
+  if (oneBrand && cfg?.mode !== 'on' && cfg?.ab !== 'toplist') return again(html)
+  // The look: what the site set on Raptor wins; otherwise the page's own.
+  const look = await pageLook(html, url, env)
+  const theme = cfg?.theme || look.theme || ''
+  const bg = cfg?.bg || look.bg || ''
+  const accent = cfg?.accent || look.accent || ''
+  let attrs = ' data-toplist="" data-toplist-auto=""'
+  if (theme) attrs += ' data-toplist-theme="' + theme + '"'
+  if (bg) attrs += ' data-toplist-bg="#' + bg + '"'
+  if (accent) attrs += ' data-toplist-accent="#' + accent + '"'
+  attrs += ' data-toplist-font="host"'
+  if (cfg?.limit) attrs += ' data-toplist-limit="' + cfg.limit + '"'
+  if (oneBrand) attrs += ' data-toplist-ab="toplist"'
   const at = h1 + pEnd + html.slice(h1 + pEnd).indexOf('>') + 1
-  return again(html.slice(0, at) + '\n<div data-toplist="" data-toplist-auto=""></div>\n' + html.slice(at))
+  return again(html.slice(0, at) + '\n<div' + attrs + '></div>\n' + html.slice(at))
 }
 
 async function injectToplist(
@@ -499,6 +586,7 @@ async function injectToplist(
   //   4. domain heuristic (FRENCH_DOMAIN_HINT regex)
   // We capture (2) here in a closure so the placeholder handler can read it.
   let pageLang: 'IT' | 'FR' | null = null
+  let siteCfg: Promise<SiteToplist | null> | undefined
   // The page's own colour, when it states one: <meta name="theme-color"> is
   // what most themes already ship, and it is the background the list should
   // sit on. Read in the head, used by the placeholder further down, and only
@@ -526,13 +614,15 @@ async function injectToplist(
         if (explicit === 'IT' || explicit === 'FR') country = explicit
         else if (pageLang) country = pageLang
         else country = detectCountry(env, hostname)
-        const themeAttr = (el.getAttribute('data-toplist-theme') ?? '').trim().toLowerCase()
+        // What the site set on Raptor fills in what the placeholder leaves out.
+        const site = (await (siteCfg ??= siteToplist(hostname, env))) ?? {}
+        const themeAttr = (el.getAttribute('data-toplist-theme') ?? site.theme ?? '').trim().toLowerCase()
         const theme = themeAttr === 'light' ? 'light' : 'dark'
         const pageExclude = el.getAttribute('data-toplist-exclude')
         const exclude = (pageExclude ?? defaultExclude).trim()
         // Optional cap: data-toplist-limit="5" renders top 5 instead of 10.
         // Validated to a 1..10 integer; ignored if invalid or unset.
-        const rawLimit = el.getAttribute('data-toplist-limit') ?? ''
+        const rawLimit = el.getAttribute('data-toplist-limit') ?? site.limit ?? ''
         const limit = /^([1-9]|10)$/.test(rawLimit) ? rawLimit : ''
         // Native look: the page's background and accent colours (hex) and
         // whether the list should use the page's font. Anything else is
@@ -546,9 +636,9 @@ async function injectToplist(
         // cream, worse than before. An explicit data-toplist-bg always wins.
         const lum = (h: string) => { const v = h.length === 3 ? h.split('').map((c) => c + c).join('') : h; const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16) / 255); return 0.2126 * r + 0.7152 * g + 0.0722 * b }
         const metaFits = !!pageColor && (themeAttr === '' || (themeAttr === 'light') === (lum(pageColor) > 0.4))
-        const hostBg = hex(el.getAttribute('data-toplist-bg')) || (metaFits ? pageColor : '')
-        const hostAccent = hex(el.getAttribute('data-toplist-accent'))
-        const hostFont = (el.getAttribute('data-toplist-font') ?? '').trim().toLowerCase() === 'host'
+        const hostBg = hex(el.getAttribute('data-toplist-bg')) || hex(site.bg ?? '') || (metaFits ? pageColor : '')
+        const hostAccent = hex(el.getAttribute('data-toplist-accent')) || hex(site.accent ?? '')
+        const hostFont = (el.getAttribute('data-toplist-font') ?? site.font ?? '').trim().toLowerCase() === 'host'
         const host = (hostBg ? '&bg=' + hostBg : '') + (hostAccent ? '&accent=' + hostAccent : '') + (hostFont ? '&font=host' : '')
         const fragment = await fetchFragment(country, theme, exclude, limit, host)
         if (fragment) {
