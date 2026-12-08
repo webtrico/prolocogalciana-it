@@ -493,6 +493,11 @@ async function pageLook(html: string, url: URL, env: { ASSETS?: Fetcher }): Prom
 // site switched off on Raptor, and for a site with TOPLIST_FALLBACK=off.
 const GAMBLING_WORDS = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|betting|slot\w*|bonus|paris sportifs?|jeux d'argent|giochi|roulette|blackjack|poker)\b/gi
 const GAMBLING_CORE = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|paris sportifs?)\b/i
+function gamblingPage(html: string): boolean {
+  const text = html.replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<[^>]+>/g, ' ')
+  const hits = (text.match(GAMBLING_WORDS) ?? []).length
+  return hits >= 4 && GAMBLING_CORE.test(text)
+}
 async function addToplistFallback(response: Response, request: Request, env: { TOPLIST_FALLBACK?: string; TOPLIST_EDGE?: string; ASSETS?: Fetcher }): Promise<Response> {
   if (response.status !== 200 || (env.TOPLIST_FALLBACK ?? '').trim().toLowerCase() === 'off') return response
   const ct = response.headers.get('Content-Type') ?? ''
@@ -507,9 +512,7 @@ async function addToplistFallback(response: Response, request: Request, env: { T
   let html: string
   try { html = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(buf) } catch { return again(buf) }
   if (/data-toplist/i.test(html) || /<meta[^>]+name=["']toplist["'][^>]+content=["']off["']/i.test(html)) return again(html)
-  const text = html.replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<[^>]+>/g, ' ')
-  const hits = (text.match(GAMBLING_WORDS) ?? []).length
-  if (hits < 4 || !GAMBLING_CORE.test(text)) return again(html)
+  if (!gamblingPage(html)) return again(html)
   const h1 = html.search(/<\/h1\s*>/i)
   if (h1 < 0) return again(html)
   const pEnd = html.slice(h1).search(/<\/p\s*>/i)
@@ -651,6 +654,110 @@ async function injectToplist(
     .transform(response)
 }
 
+// The offer wheel: a "spin the wheel" popup with six brands of the site's
+// market ranking, built for this site by toplist-edge (GET /wheel/:country,
+// toplist-edge src/wheel/build.ts) and put before </body> here. The edge
+// answers with the snippet only when the site gets it (its switch on
+// Raptor, the rollout, never a site about addiction help, children or
+// health); this worker then shows it only on a gambling page (the same rule
+// as the toplist fallback above) whose title, H1 and description are not
+// about those topics either, and never on a page with
+// <meta name="wheel" content="off">. The fetch starts as the page is read,
+// beside the toplist's, gives up after 1.5 s, and is kept five minutes; on
+// any failure (an older edge without the route answers 404) the page goes
+// out without it. The wheel's links are built by its script in the browser,
+// so partnerRel never sees them.
+//
+// Seven sites carried an older "500€ + 200 FS" exit popup in their own HTML
+// (div#exit-popup with its .exit-card). The wheel replaces it: on those
+// domains only, the element is emptied and hidden here, kept as an empty
+// node so the page's own script, which still looks it up, does not throw.
+const WHEEL_OLD_POPUP_SITES = new Set(['eperle.fr', 'homme-presse.fr', 'kristofmeunier.fr', 'laurencepinsard.fr', 'lescybers.fr', 'nagpal-psychanalyste.fr', 'sgcasino.online'])
+// The wheel's query key on this site: on its brand links (/vai/<slug>?<key>=1,
+// so the click is counted for the wheel) and on its beacon. One letter,
+// chosen by the domain; toplist-edge wheel/decide.ts wheelParam is the same.
+function wheelParam(host: string): string {
+  return ['w', 'r', 'k', 'z', 'u', 'o', 'j'][fnv1a('wp|' + apexHost(host.toLowerCase())) % 7]
+}
+const WHEEL_TOPIC = /(?<![\wÀ-ÿ])(dipendenz[ae]|ludopati\w*|gioco patologico|giocatori anonimi|cocaina|drog(?:a|he)|tossicodipend\w*|alcolist\w*|autismo|autistic\w*|scuol[ae]|infanzia|bambin[ie]|asil[oi] nido|pediatr\w*|salute|sanit[àa]|farmaci[ae]|medic[oi]|medicina|ospedal[ei]|clinic[ae]|psicolog\w*|psichiatr\w*|terapi[ae]|naturopat\w*|benessere psicologico|balbuzie|malatti[ae]|sindrome|d[ée]pendances?|addictions?|enfants?|[ée]coles?|sant[ée]|pharmacies?|m[ée]decins?|h[ôo]pita(?:l|ux)|psycholog\w*|psychanaly\w*|th[ée]rapies?|maladies?|syndromes?|autisme)(?![\wÀ-ÿ])/i
+// The lines every gambling page is meant to carry are not a page about addiction.
+const WHEEL_WARNINGS = /(il )?gioco (pu[òo] (causare|creare|provocare)|crea) dipendenza|(le jeu|les jeux( d'argent)?|jouer) (peu(t|vent)|comporte) [^.<]{0,40}d[ée]pendance|jouer comporte des risques[^.<]{0,60}/gi
+function wheelTopicPage(html: string): boolean {
+  const pick = (re: RegExp) => { const m = re.exec(html); return m ? m[1] : '' }
+  const head = [pick(/<title[^>]*>([\s\S]*?)<\/title>/i), pick(/<h1[^>]*>([\s\S]*?)<\/h1>/i),
+    pick(/<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']*)/i) || pick(/<meta\b[^>]*content=["']([^"']*)["'][^>]*name=["']description["']/i)]
+    .join(' ').replace(/<[^>]+>/g, ' ').replace(/&#0?39;|&rsquo;|&apos;/g, "'").replace(WHEEL_WARNINGS, ' ')
+  return WHEEL_TOPIC.test(head)
+}
+const wheelMemo = new Map<string, { at: number; html: string }>()
+function wheelSnippet(response: Response, url: URL, env: { COUNTRY?: string; TOPLIST_EDGE?: string }): Promise<string> {
+  if (response.status !== 200 || !(response.headers.get('Content-Type') ?? '').includes('text/html')) return Promise.resolve('')
+  const host = apexHost(url.hostname.toLowerCase())
+  const country = detectCountry(env, host)
+  const key = host + '|' + country
+  const hit = wheelMemo.get(key)
+  if (hit && Date.now() - hit.at < 300000) return Promise.resolve(hit.html)
+  const edgeBase = (env.TOPLIST_EDGE ?? DEFAULT_TOPLIST_EDGE).replace(/\/+$/, '')
+  return fetch(edgeBase + '/wheel/' + country + '?domain=' + encodeURIComponent(host), { cf: { cacheTtl: 300, cacheEverything: true }, redirect: 'manual', signal: AbortSignal.timeout(1500) })
+    .then(async function (r) {
+      const t = r.status === 200 && r.headers.get('X-Wheel') === 'on' ? await r.text() : ''
+      return /^<script>[\s\S]+<\/script>$/.test(t) && t.indexOf('</') === t.length - 9 ? t : ''
+    })
+    .catch(function () { return '' })
+    .then(function (html) { wheelMemo.set(key, { at: Date.now(), html: html }); return html })
+}
+async function injectWheel(response: Response, request: Request, pending: Promise<string>): Promise<Response> {
+  if (response.status !== 200 || !(response.headers.get('Content-Type') ?? '').includes('text/html')) return response
+  const url = new URL(request.url)
+  const oldPopup = WHEEL_OLD_POPUP_SITES.has(apexHost(url.hostname.toLowerCase()))
+  const buf = await response.arrayBuffer()
+  const headers = new Headers(response.headers)
+  headers.delete('Content-Length')
+  const again = (body: ArrayBuffer | string) => new Response(body, { status: response.status, statusText: response.statusText, headers })
+  if (buf.byteLength === 0 || buf.byteLength > 2000000) return again(buf)
+  let html: string
+  try { html = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(buf) } catch { return again(buf) }
+  const off = /<meta\b(?=[^>]*\bname=["']?wheel["'\s>])(?=[^>]*\bcontent=["']?off\b)[^>]*>/i.test(html)
+  let snippet = !off && gamblingPage(html) && !wheelTopicPage(html) ? await pending : ''
+  // Never a wheel in the other language: a page that says it is Italian gets
+  // only a wheel with /vai/ links, a French one only one with /aller/ links.
+  const lang = ((/<html\b[^>]*\blang=["']?([a-z]{2})/i.exec(html) ?? [])[1] ?? '').toLowerCase()
+  if (snippet && ((lang === 'it' && snippet.indexOf('"/vai/"') < 0) || (lang === 'fr' && snippet.indexOf('"/aller/"') < 0))) snippet = ''
+  const removeOld = oldPopup && html.indexOf('<div class="exit-card">') >= 0
+  if (!snippet && !removeOld) return again(html)
+  let rw = new HTMLRewriter()
+  if (removeOld) rw = rw.on('div#exit-popup[role="dialog"]', {
+    element(el) {
+      el.setInnerContent('')
+      for (const a of ['role', 'aria-modal', 'aria-labelledby', 'onclick']) el.removeAttribute(a)
+      el.setAttribute('hidden', '')
+      el.setAttribute('style', 'display:none!important')
+    },
+  })
+  if (snippet) rw = rw.on('body', { element(el) { el.append(snippet, { html: true }) } })
+  return rw.transform(again(html))
+}
+
+// A wheel's beacon (an open, a turn, a click), posted to this site's beacon
+// path with the wheel's key as its query. A hit that is not a person is
+// dropped; the rest is sent on to the admin with this site's key, like the
+// page beacon below.
+async function handleWheelHit(request: Request, url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const ok = new Response(null, { status: 204 })
+  if (botReason(request)) return ok
+  let hit: { k?: unknown; e?: unknown; m?: unknown; b?: unknown } | null = null
+  try { hit = await request.json() } catch { hit = null }
+  const e = hit && hit.k === 'w' && typeof hit.e === 'string' ? hit.e : ''
+  if (e !== 'o' && e !== 's' && e !== 'c') return ok
+  const admin = (env.TOPLIST_ADMIN ?? DEFAULT_TOPLIST_ADMIN).replace(/\/+$/, '')
+  ctx.waitUntil(fetch(admin + '/wheel-beacon', {
+    method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/json', 'X-Beacon-Edge': '1', 'X-Beacon-Key': env.BEACON_KEY ?? '' },
+    body: JSON.stringify({ domain: apexHost(url.hostname), e: e, m: hit && (hit.m === 't' || hit.m === 'e') ? hit.m : '', b: hit && typeof hit.b === 'string' && /^[a-z0-9-]{1,40}$/.test(hit.b) ? hit.b : '' }),
+  }).then(function () { return undefined }, function () { return undefined }))
+  return ok
+}
+
 // Resolve /go/:slug → 302 redirect to the brand's affiliate URL. Looks up the
 // brand on toplist-edge; relies on Cloudflare's edge cache so we don't hit
 // toplist-edge for every click after the first. After resolving, fires a
@@ -729,7 +836,10 @@ async function handleCloak(
   // Now every click is logged and carries its verdict. Recording a bot as a bot
   // beats not recording it: the raw count stays auditable, and "no clicks" and
   // "all of them automated" stop looking identical.
-  ctx.waitUntil(logClick(edgeBase, request, url, country, clickedSlug, isBotRequest(request)))
+  // A click from the offer wheel carries the wheel's key: it is recorded on
+  // the wheel's own channel, never as a click of the ranking table.
+  const fromWheel = url.searchParams.get(wheelParam(url.hostname)) === '1'
+  ctx.waitUntil(logClick(edgeBase, request, url, country, clickedSlug, isBotRequest(request), fromWheel))
 
   return new Response(null, {
     status: 302,
@@ -847,7 +957,8 @@ async function logClick(
   url: URL,
   country: string,
   slug: string,
-  bot: boolean
+  bot: boolean,
+  fromWheel = false
 ): Promise<void> {
   // Hash the user-agent (8 char prefix) for unique-visitor estimates without
   // storing the raw UA. The hash is per-request — privacy-friendly enough
@@ -900,6 +1011,7 @@ async function logClick(
         // that costs a crawler anything to produce — see migration 0104.
         e: url.searchParams.get('e') ?? undefined,
         t: url.searchParams.get('t') ?? undefined,
+        via: fromWheel ? 'wheel' : undefined,
       }),
     })
   } catch { /* never bubble click-log errors */ }
@@ -1222,7 +1334,7 @@ async function handleCssBundle(url: URL, env: Env): Promise<Response> {
   headers.set('Content-Type', 'text/css; charset=utf-8')
   headers.set('Cache-Control', 'public, max-age=86400')
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v)
-  return new Response(fixCss(parts.join('\n')), { status: 200, headers })
+  return new Response(fixCss(await withoutWidgetCss(parts.join('\n'), url.hostname, env)), { status: 200, headers })
 }
 
 // /_css/i<hash>.css?p=/page/ — the <style> blocks of that page as one
@@ -1274,7 +1386,8 @@ async function handleInlineCss(url: URL, env: Env): Promise<Response> {
     html = await built.text()
   } catch { /* the page as stored */ }
   const blocks = inlineStyleBlocks(html.replace(/<!--[\s\S]*?-->/g, '')) ?? []
-  return new Response(blocks.map(fixStyleBlock).join('\n'), { status: 200, headers })
+  const own = await Promise.all(blocks.map((b) => withoutWidgetCss(b, url.hostname, env)))
+  return new Response(own.map(fixStyleBlock).join('\n'), { status: 200, headers })
 }
 
 // ── The trust footer and the pages behind it ──────────────────────────────
@@ -2539,6 +2652,400 @@ function partnerRel(response: Response): Response {
   }).transform(response)
 }
 
+// The affiliate-button paint and the widget-CSS guard, always on (ownPagePasses,
+// widgetCssResponse, withoutWidgetCss): mcp-server/src/worker-buttons.ts.
+
+// ── Affiliate buttons: vivid red or green, never the site's accent ────────
+// The widget's choice, kept in step with toplist-edge ctaColor (layouts/
+// common.ts): red, or green when the site's accent is red, orange or pink;
+// one of three shades per family, picked per domain and country with fnv1a.
+// The third colour of each is the hover shade. White on every one is 4.5:1 or
+// more (the lightest, #e11d48, is 4.70).
+const CTA_REDS = [['#dc2626', '#b91c1c', '#941616'], ['#e11d48', '#be123c', '#980e30'], ['#c81e1e', '#991b1b', '#7a1616']]
+const CTA_GREENS = [['#15803d', '#166534', '#12512a'], ['#11823b', '#0d6b31', '#0a5627'], ['#0f7a3a', '#14532d', '#104224']]
+// The accents the widget draws for a site that names none: the first draw of
+// the domain's rng (toplist-edge buildContext, PALETTES).
+const DRAWN_ACCENTS = ['#3b82f6', '#6366f1', '#0ea5e9', '#f59e0b', '#ef4444', '#10b981', '#8b5cf6']
+function isWarmAccent(hex: string): boolean {
+  let v = String(hex ?? '').trim().replace(/^#/, '')
+  if (/^[0-9a-f]{3}$/i.test(v)) v = v.split('').map((c) => c + c).join('')
+  if (!/^[0-9a-f]{6}$/i.test(v)) return false
+  const n = parseInt(v, 16)
+  const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min
+  if (d === 0) return false
+  const l = (max + min) / 2
+  if (d / (1 - Math.abs(2 * l - 1)) < 0.25) return false
+  let h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4
+  h = (h * 60 + 360) % 360
+  return h < 45 || h >= 290
+}
+function drawnAccent(domain: string): string {
+  const s = (Math.imul((fnv1a((domain || '_').toLowerCase().trim()) >>> 0) || 1, 1664525) + 1013904223) >>> 0
+  return DRAWN_ACCENTS[Math.floor(s / 0x100000000 * DRAWN_ACCENTS.length)]
+}
+// domain is what the worker sends the edge as ?domain= (the request's host),
+// country the toplist's country, accent the widget's accent input ('' when
+// the widget draws its own).
+function ctaShades(domain: string, country: string, accent: string): { green: boolean; red: string[]; greenShade: string[] } {
+  const i = fnv1a(('ctacol|' + domain + '|' + country).toLowerCase()) % 3
+  return { green: isWarmAccent(accent || drawnAccent(domain)), red: CTA_REDS[i], greenShade: CTA_GREENS[i] }
+}
+
+// Six names per site for the marker class, the two family classes, the class
+// on a link whose button is an element inside it, and two custom properties.
+// Drawn from the domain like the logo prefix, so no two sites share them.
+function buttonNames(hostname: string): string[] {
+  const head = 'abcdefghjkmnpqrstuvwxyz', tail = head + '23456789'
+  const base = hostname.toLowerCase().replace(/^www\./, '')
+  const out: string[] = []
+  for (let i = 0; out.length < 6 && i < 50; i++) {
+    let n = fnv1a('btn|' + i + '|' + base)
+    let s = head[n % head.length]
+    n = Math.floor(n / head.length)
+    const len = 3 + (n % 3)
+    n = Math.floor(n / 3)
+    for (let k = 0; k < len; k++) { s += tail[n % tail.length]; n = Math.floor(n / tail.length) }
+    if (out.indexOf(s) < 0) out.push(s)
+  }
+  return out
+}
+
+// The CSS: the colours of each family as two custom properties, which the
+// inline style the script sets reads; hover, keyboard focus and press move
+// them a shade darker. Inline !important beats any stylesheet rule, so the
+// states can only reach the fill through these properties. The marker class
+// four times is (0,4,0) for the text colour of the label's own children.
+function buttonCss(nm: string[], red: string[], green: string[]): string {
+  const [K, R, G, H, A, B] = nm
+  const k = '.' + K + '.' + K + '.' + K + '.' + K
+  const fam = (F: string, c: string[]) => {
+    const on = k + '.' + F
+    return on + '{--' + A + ':' + c[0] + ';--' + B + ':' + c[1] + '}'
+      + on + ':hover,' + on + ':focus-visible,.' + H + ':hover ' + on + ',.' + H + ':focus-visible ' + on + '{--' + A + ':' + c[1] + ';--' + B + ':' + c[2] + '}'
+      + on + ':active,.' + H + ':active ' + on + '{--' + A + ':' + c[2] + ';--' + B + ':' + c[2] + '}'
+  }
+  return '<style>' + fam(R, red) + fam(G, green)
+    // A host's coloured glow or pulse (spassoinravenna.it animates a green
+    // box-shadow round its bar button) would ring the new fill in the old
+    // colour: one neutral shadow instead.
+    + k + '{-webkit-text-fill-color:#fff!important;text-shadow:none!important;box-shadow:0 1px 2px rgba(0,0,0,.18)!important}' + k + ' *{color:inherit!important;-webkit-text-fill-color:inherit!important;text-shadow:none!important}'
+    + k + ':focus-visible,.' + H + ':focus-visible{outline:2px solid #fff!important;outline-offset:1px!important;box-shadow:0 0 0 4px #111827!important}'
+    + '@media (prefers-reduced-motion:reduce){' + k + ',.' + H + '{transition:none!important}}'
+    + '</style>'
+}
+
+// The script. A link to /vai/ or /aller/ on this site is a button when its
+// computed style draws one: a background colour or image, a border with
+// padding, or a block-level box with padding all round. A short label inside
+// the link that draws the button itself (span.btn in a card or a bar) is the
+// button instead. Not a button: a link with no text (a logo), plain inline
+// text, anything under 20px or over 100px tall or holding an image over
+// 40px (a card), a badge laid over a thumbnail (position:absolute), and a
+// menu: a link among four or more affiliate links side by side in one list
+// (a mirror site's whole side menu goes to /vai/).
+// Links in the widget ([data-toplist]) are the widget's own and already right.
+// (Written "[data-"+"toplist]" in the script: the worker and its tests read
+// the bare word in a page as "this page has a widget".)
+// Only colours and weight change, never size or position: background, text
+// and border colour, text-shadow and box-shadow (in the CSS block), and bold
+// where the label is lighter.
+function buttonScript(nm: string[], primaryGreen: boolean, red: string[], green: string[]): string {
+  const rgb = (h: string) => { const n = parseInt(h.slice(1), 16); return '[' + (n >> 16) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ']' }
+  // Hand-minified to stay under 2.5 KB. N host without www, U this site's
+  // affiliate link, X a px number, T the text, V a colour as [r,g,b,a], Y
+  // relative luminance + .05 (gamma 2.2: plenty for a 1.6 threshold), Q the
+  // colour family (0 red, 1 green, -1 neither), S draws a button,
+  // M holds an image over 40px, O a button with a label of at most n
+  // characters, E the element to paint, A a menu item, Z the background
+  // behind it, W too close to it, I paint, J the pass, j the pass a moment
+  // later. It runs at once (the script is the last thing in the body), on
+  // load, on DOM additions for ten seconds (late widgets), and after a
+  // scroll, which is when a bar that shows on scroll appears: a link with no
+  // box yet is left for a later pass; and every 1.5 s after that, for what a
+  // carousel or a tab reveals with no scroll (yonibet24.it's slides stayed
+  // yellow). F gives a partner link built by the page's own script
+  // rel="nofollow" in place of "sponsored" (trovaparchi.it builds cards in
+  // JavaScript, out of the worker's HTML pass). The paint goes in
+  // as !important inline declarations; transitions are held off while it
+  // lands (a forced style read), so a host's own transition does not animate
+  // it.
+  const paint = ';background:linear-gradient(180deg,var(--' + nm[4] + '),var(--' + nm[5] + '))!important;border-color:var(--' + nm[5] + ')!important;color:#fff!important'
+  return '<script>(function(){try{var K="' + nm[0] + '",R="' + nm[1] + '",G="' + nm[2] + '",H="' + nm[3] + '",D="' + paint + '",P=[' + rgb(red[0]) + ',' + rgb(green[0]) + '],d=document,C=getComputedStyle,L=N(location.hostname),q,o;'
+    + 'function N(x){return x.replace(/^www[.]/,"")}'
+    + 'function U(a){var p=a.pathname||"";return N(a.hostname||"")==L&&!(p.indexOf("/vai/")&&p.indexOf("/aller/"))}'
+    + 'function X(v){return parseFloat(v)||0}'
+    + 'function T(e){return e.textContent.trim()}'
+    + 'function V(s){s=String(s).replace(/[^0-9.,]/g,"").split(",");return s[2]?[+s[0],+s[1],+s[2],s[3]?+s[3]:1]:0}'
+    + 'function Y(c){for(var s=.05,i=0;i<3;i++)s+=[.2126,.7152,.0722][i]*Math.pow(c[i]/255,2.2);return s}'
+    + 'function Q(c){return c[0]-c[1]>40&&c[0]-c[2]>40?0:c[1]-c[0]>40&&c[1]-c[2]>20?1:-1}'
+    + 'function S(e){var s=C(e),c=V(s.backgroundColor),n=s.display!="inline",v=X(s.paddingTop),h=X(s.paddingLeft);return(n||h>=6)&&(c&&c[3]>.1||s.backgroundImage!="none"||X(s.borderTopWidth)&&V(s.borderTopColor)[3]>.1&&(v>=3||h>=8))||n&&v>=6&&h>=10}'
+    + 'function M(e){for(var m=e.querySelectorAll("img,svg,video"),i=0;i<m.length;i++)if(m[i].getBoundingClientRect().height>40)return 1}'
+    + 'function O(e,n){var t=T(e),r=e.getBoundingClientRect().height;return t&&t.length<=n&&r>19&&r<=100&&!M(e)&&S(e)}'
+    + 'function E(a){for(var o=O(a,80),t=T(a).length,l=a.querySelectorAll("*"),i=0;i<l.length;i++)if(O(l[i],40)&&C(l[i]).position[0]!="a"&&(!o||T(l[i]).length<.8*t))return l[i];return o&&a}'
+    + 'function A(a){var b=a.parentElement;b.tagName=="LI"&&(b=b.parentElement);return[].filter.call(b.querySelectorAll(":scope>a,:scope>li>a"),U).length>3}'
+    + 'function Z(e){while(e=e.parentElement){var c=V(C(e).backgroundColor);if(c&&c[3]>.5)return c}return[255,255,255]}'
+    + 'function W(f,b){var x=Y(P[f]),y=Y(b);return(x>y?x/y:y/x)<1.6||Q(b)==f}'
+    + 'function I(a,e){var b=Z(e),f=' + (primaryGreen ? 1 : 0) + ',s=e.style,t=s.cssText+D+(C(e).fontWeight<600?";font-weight:700!important":"");if(W(f,b)&&(Q(b)==f||!W(1-f,b)))f=1-f;e.classList.add(K,f?G:R);e!=a&&a.classList.add(H);s.cssText=t+";transition:none!important";C(e).color;s.cssText=t}'
+    + 'function F(a){/sponsored/.test(a.rel)&&(a.rel=["nofollow"].concat(a.rel.split(" ").filter(function(t){return t&&t!="sponsored"&&t!="nofollow"})).join(" "))}'
+    + 'function J(){d.querySelectorAll("a[href]").forEach(function(a,e){U(a)&&F(a);a.closest("[data-nobuttons],[data-"+"toplist],."+K+",."+H)||!U(a)||A(a)||(e=E(a))&&I(a,e)})}'
+    + 'function j(){clearTimeout(q);q=setTimeout(J,99)}J();addEventListener("load",J);addEventListener("scroll",j,{passive:!0});'
+    + 'o=new MutationObserver(j);o.observe(d,{childList:1,subtree:1});setTimeout(function(){o.disconnect()},1e4);setInterval(J,1500)'
+    + '}catch(e){}})();</script>'
+}
+
+// The site's toplist settings (siteToplist) with the two switches these
+// passes read: buttons "off", widgetcss "keep".
+type OwnSwitches = { accent?: string; buttons?: string; widgetcss?: string }
+
+// A link to this site's /vai/ or /aller/ (relative, or absolute on this host
+// or its www twin).
+const AFF_BUTTON_HREF = /^(?:(?:https?:)?\/\/([^\/?#]+))?\/(?:vai|aller)\//i
+
+function affiliateButtons(response: Response, request: Request, env: Env): Response {
+  if (response.status !== 200 || !(response.headers.get('Content-Type') ?? '').includes('text/html')) return response
+  const url = new URL(request.url)
+  const host = url.hostname.toLowerCase()
+  const apex = host.replace(/^www\./, '')
+  let found = false, off = false, done = false, inWidget = 0, widget = false
+  let lang = '', explicit = '', dataAccent = '', css = '', sheet = ''
+  return new HTMLRewriter()
+    .on('html', {
+      element(el) {
+        const l = (el.getAttribute('lang') ?? '').toLowerCase().split('-')[0]
+        lang = l === 'it' ? 'IT' : l === 'fr' ? 'FR' : ''
+        if (el.hasAttribute('data-nobuttons')) off = true
+      },
+    })
+    .on('meta[name="buttons"]', {
+      element(el) { if ((el.getAttribute('content') ?? '').trim().toLowerCase() === 'off') off = true },
+    })
+    .on('style', {
+      text(t) { if (css.length < 300000) css += t.text },
+    })
+    .on('link[rel]', {
+      element(el) {
+        if (!sheet && (el.getAttribute('rel') ?? '').trim().toLowerCase() === 'stylesheet' && el.getAttribute('href')) {
+          sheet = '<link rel="stylesheet" href="' + (el.getAttribute('href') ?? '').replace(/"/g, '') + '">'
+        }
+      },
+    })
+    .on('[data-toplist]', {
+      element(el) {
+        widget = true
+        const x = (el.getAttribute('data-toplist') ?? '').toUpperCase()
+        if (!explicit && (x === 'IT' || x === 'FR')) explicit = x
+        if (!dataAccent) dataAccent = (el.getAttribute('data-toplist-accent') ?? '').trim()
+        inWidget++
+        try { el.onEndTag(() => { inWidget-- }) } catch { /* a void element */ }
+      },
+    })
+    .on('a[href]', {
+      element(el) {
+        if (found || inWidget > 0) return
+        const m = AFF_BUTTON_HREF.exec((el.getAttribute('href') ?? '').trim())
+        if (m && (!m[1] || m[1].toLowerCase().replace(/^www\./, '') === apex)) found = true
+      },
+    })
+    .on('body', {
+      element(el) {
+        if (el.hasAttribute('data-nobuttons')) off = true
+        el.onEndTag(async (end) => {
+          if (done || !found || off) return
+          done = true
+          const site: OwnSwitches = (await siteToplist(host, env)) ?? {}
+          if ((site.buttons ?? '').toLowerCase() === 'off') return
+          // The widget's accent input: the placeholder's attribute, the site's
+          // setting; with neither, a page that has a widget gets the colour the
+          // widget draws, and a page without one is read the way the
+          // automatic toplist reads it.
+          let accent = dataAccent || site.accent || ''
+          if (!accent && !widget) accent = (await pageLook('<style>' + css + '</style>' + sheet, url, env)).accent ?? ''
+          const country = explicit || lang || detectCountry(env, host)
+          const c = ctaShades(host, country, accent)
+          const nm = buttonNames(host)
+          end.before(buttonCss(nm, c.red, c.greenShade) + buttonScript(nm, c.green, c.red, c.greenShade), { html: true })
+        })
+      },
+    })
+    .transform(response)
+}
+
+// ── The widget's look: no host CSS aimed at [data-toplist] ────────────────
+// A selector that targets the widget's mount or anything inside it. The
+// argument of :not() is set aside first: div:not([data-toplist]) is about
+// everything else.
+const WIDGET_SEL = /\[\s*data-toplist(?:-[a-z-]+)?\s*(?:[~|^$*]?=|\])/i
+function withoutNot(sel: string): string {
+  let out = '', i = 0
+  while (i < sel.length) {
+    if (sel.slice(i, i + 5).toLowerCase() === ':not(') {
+      let depth = 1, j = i + 5
+      while (j < sel.length && depth > 0) { if (sel[j] === '(') depth++; else if (sel[j] === ')') depth--; j++ }
+      i = j
+      continue
+    }
+    out += sel[i]
+    i++
+  }
+  return out
+}
+function targetsWidget(sel: string): boolean {
+  return WIDGET_SEL.test(withoutNot(sel.replace(/\/\*[\s\S]*?\*\//g, '')))
+}
+// A rule that only places the mount in the page stays: its selector ends on
+// the mount itself (nothing inside it), and it sets nothing but the space
+// around it (margin, min-height). spassoinravenna.it reserves
+// [data-toplist]{min-height:120px}, clublacerquetta.it gives it
+// margin-top:10px: neither touches how the widget looks, and dropping them
+// would move the article around it.
+const WIDGET_MOUNT_END = /\[\s*data-toplist(?:-[a-z-]+)?\s*(?:[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[^\]\s]*)\s*(?:[is]\s*)?)?\]((?:\[[^\]]*\]|:[a-z-]+(?:\([^)]*\))?)*)\s*$/i
+const MOUNT_PROPS = /^(?:margin(?:-[a-z]+)*|min-height|min-block-size|scroll-margin(?:-[a-z]+)*|clear|contain-intrinsic-[a-z-]+)$/i
+function placesMountOnly(sel: string, block: string): boolean {
+  const s = withoutNot(sel.replace(/\/\*[\s\S]*?\*\//g, '')).trim()
+  const m = WIDGET_MOUNT_END.exec(s)
+  if (!m || /::/.test(m[1])) return false
+  const decls = block.replace(/\/\*[\s\S]*?\*\//g, '').split(';').map((d) => d.trim()).filter(Boolean)
+  return decls.length > 0 && decls.every((d) => MOUNT_PROPS.test(d.split(':')[0].trim()))
+}
+// Past a comment or a string starting at i; i itself when neither starts there.
+function cssSkip(css: string, i: number): number {
+  const c = css[i]
+  if (c === '/' && css[i + 1] === '*') { const e = css.indexOf('*/', i + 2); return e < 0 ? css.length : e + 2 }
+  if (c === '"' || c === "'") {
+    let j = i + 1
+    while (j < css.length && css[j] !== c && css[j] !== '\n') j += css[j] === '\\' ? 2 : 1
+    return j + 1
+  }
+  if (c === '\\') return i + 2
+  return i
+}
+// The first { ; or } at this level from i, or -1.
+function cssStop(css: string, i: number): number {
+  let paren = 0
+  while (i < css.length) {
+    const j = cssSkip(css, i)
+    if (j !== i) { i = j; continue }
+    const c = css[i]
+    if (c === '(') paren++
+    else if (c === ')') paren = Math.max(0, paren - 1)
+    else if (paren === 0 && (c === '{' || c === ';' || c === '}')) return i
+    i++
+  }
+  return -1
+}
+// The } that closes the block opening at j, or -1.
+function cssBlockEnd(css: string, j: number): number {
+  let depth = 0, i = j
+  while (i < css.length) {
+    const k = cssSkip(css, i)
+    if (k !== i) { i = k; continue }
+    if (css[i] === '{') depth++
+    else if (css[i] === '}') { depth--; if (depth === 0) return i }
+    i++
+  }
+  return -1
+}
+// The selector list split on its top-level commas.
+function cssSelectors(prelude: string): string[] {
+  const out: string[] = []
+  let depth = 0, start = 0, i = 0
+  while (i < prelude.length) {
+    const j = cssSkip(prelude, i)
+    if (j !== i) { i = j; continue }
+    const c = prelude[i]
+    if (c === '(' || c === '[') depth++
+    else if (c === ')' || c === ']') depth = Math.max(0, depth - 1)
+    else if (c === ',' && depth === 0) { out.push(prelude.slice(start, i)); start = i + 1 }
+    i++
+  }
+  out.push(prelude.slice(start))
+  return out
+}
+// The CSS without the rules aimed at the widget; null when it does not split
+// cleanly, and then the caller keeps it as it is. A rule whose list also
+// names other things keeps those; @media, @supports, @container, @layer and
+// @document blocks are gone through the same way, everything else is copied.
+function dropWidgetRules(css: string): string | null {
+  let out = '', i = 0
+  while (i < css.length) {
+    let t = i
+    for (;;) {
+      while (t < css.length && /\s/.test(css[t])) t++
+      if (css[t] === '/' && css[t + 1] === '*') { t = cssSkip(css, t); continue }
+      if (css.startsWith('<!--', t)) { t += 4; continue }
+      if (css.startsWith('-->', t)) { t += 3; continue }
+      break
+    }
+    out += css.slice(i, t)
+    i = t
+    if (i >= css.length) break
+    const j = cssStop(css, i)
+    if (j < 0) { out += css.slice(i); break }
+    if (css[j] === '}') return null
+    if (css[j] === ';') { out += css.slice(i, j + 1); i = j + 1; continue }
+    const k = cssBlockEnd(css, j)
+    if (k < 0) return null
+    const prelude = css.slice(i, j)
+    if (prelude[0] === '@') {
+      if (/^@(?:media|supports|container|layer|document|-moz-document)\b/i.test(prelude)) {
+        const inner = dropWidgetRules(css.slice(j + 1, k))
+        if (inner === null) return null
+        out += prelude + '{' + inner + '}'
+      } else out += css.slice(i, k + 1)
+    } else {
+      const sels = cssSelectors(prelude)
+      const block = css.slice(j + 1, k)
+      const keep = sels.filter((s) => !targetsWidget(s) || placesMountOnly(s, block))
+      if (keep.length === sels.length) out += css.slice(i, k + 1)
+      else if (keep.length) out += keep.map((s) => s.trim()).join(',') + (/\s+$/.exec(prelude)?.[0] ?? '') + css.slice(j, k + 1)
+    }
+    i = k + 1
+  }
+  return out
+}
+function stripWidgetRules(css: string): string {
+  if (!/data-toplist/i.test(css)) return css
+  return dropWidgetRules(css) ?? css
+}
+async function widgetCssKept(hostname: string, env: Env): Promise<boolean> {
+  const site: OwnSwitches | null = await siteToplist(hostname, env)
+  return (site?.widgetcss ?? '').toLowerCase() === 'keep'
+}
+async function withoutWidgetCss(css: string, hostname: string, env: Env): Promise<string> {
+  if (!/data-toplist/i.test(css) || await widgetCssKept(hostname, env)) return css
+  return stripWidgetRules(css)
+}
+// A stylesheet of the site's own, as it is served.
+async function widgetCssResponse(response: Response, request: Request, env: Env): Promise<Response> {
+  if (response.status !== 200 || !(response.headers.get('Content-Type') ?? '').includes('text/css')) return response
+  const css = await response.text()
+  const fixed = await withoutWidgetCss(css, new URL(request.url).hostname, env)
+  const headers = new Headers(response.headers)
+  headers.delete('Content-Length')
+  if (fixed !== css) headers.delete('ETag')
+  return new Response(fixed, { status: 200, headers })
+}
+// The page's <style> elements. Each is gathered whole (the rewriter hands
+// text over in pieces) and written back in one piece, changed or not.
+function widgetStyleBlocks(response: Response, request: Request, env: Env): Response {
+  if (response.status !== 200 || !(response.headers.get('Content-Type') ?? '').includes('text/html')) return response
+  const host = new URL(request.url).hostname
+  let buf = ''
+  return new HTMLRewriter().on('style', {
+    async text(t) {
+      if (!t.lastInTextNode) { buf += t.text; t.remove(); return }
+      const css = buf + t.text
+      buf = ''
+      t.replace(await withoutWidgetCss(css, host, env), { html: true })
+    },
+  }).transform(response)
+}
+// Both page passes, in the order they run.
+function ownPagePasses(response: Response, request: Request, env: Env): Response {
+  return affiliateButtons(widgetStyleBlocks(response, request, env), request, env)
+}
+
 function applyPlan(p: PagePlan, response: Response): Response {
   let priorityDone = !p.prioritySrc
   let heroDone = !p.heroSrc
@@ -2957,6 +3464,7 @@ export default {
     // POST only: a GET to the same path still falls through to the assets, so
     // this can never shadow a real page.
     if (request.method === 'POST' && url.pathname === beaconPath(url.hostname)) {
+      if (url.search === '?' + wheelParam(url.hostname)) return handleWheelHit(request, url, env, ctx)
       return handleBeaconHit(request, url, env, ctx)
     }
 
@@ -3058,15 +3566,18 @@ export default {
           return handleNotFound(url, env, request.method)
         }
       }
-      const withCss = await fixCssResponse(assetResponse, env)
+      // The wheel is asked for now, beside the toplist, and put in last.
+      const wheelPending = wheelSnippet(assetResponse, url, env)
+      const withCss = await fixCssResponse(await widgetCssResponse(assetResponse, request, env), env)
       const withWidget = await addToplistFallback(withCss, request, env)
       const withToplist = await injectToplist(withWidget, request, env)
       // The edge SEO fixes, after the toplist is in the page (its links and
       // images are fixed too) and before the mirror, robots and beacon passes.
-      const withFixes = await fixPage(partnerRel(withToplist), request, env)
+      const withFixes = ownPagePasses(await fixPage(partnerRel(withToplist), request, env), request, env)
+      const withWheel = await injectWheel(withFixes, request, wheelPending)
       const withMirror = (env.SUBDOMAIN_HOST && env.SUBDOMAIN_SLUG)
-        ? injectSubdomainMirrorMeta(withFixes, url, env)
-        : withFixes
+        ? injectSubdomainMirrorMeta(withWheel, url, env)
+        : withWheel
       const withRobots = injectRobotsMeta(withMirror, env)
       return withSecurityHeaders(injectBeacon(withRobots, url, env), request)
     } catch {
