@@ -1064,6 +1064,9 @@ function parseAttrs(tag: string): Record<string, string> {
 function relTokens(v: string | null): string[] {
   return (v ?? '').toLowerCase().split(/\s+/).filter((t) => t !== '')
 }
+// A link to a partner: this site's cloak paths (/vai/, /aller/, /go/) or the
+// ranking edge's redirects (/go/<market>/<slug>, /c/<token>/<slug>).
+const AFFILIATE_HREF = /^(?:https?:\/\/[^\/]+)?\/(?:vai|aller|go|c)\//i
 // The path (with query) of a URL on this site, or null when it points
 // elsewhere. www and apex count as the same site: the worker sends one to the
 // other anyway.
@@ -2518,6 +2521,24 @@ function fixJsonLd(raw: string, p: PagePlan): string | null {
   return JSON.stringify(data).replace(/<\//g, '<\\/').replace(/<!--/g, '<\!--').replace(/-->/g, '--\>')
 }
 
+// Every partner link (the cloak paths, the edge's redirects, anything marked
+// sponsored) carries rel="nofollow" and never "sponsored": the team's rule
+// since December 2026. On every site and every page, whatever FIX_PAGE says:
+// a rel value is not something a reader sees, so it adds no footprint, and
+// the page's authored links and the injected toplist come out the same.
+// Runs before fixPage, whose pass then leaves these links alone.
+function partnerRel(response: Response): Response {
+  if (response.status !== 200 || !(response.headers.get('Content-Type') ?? '').includes('text/html')) return response
+  return new HTMLRewriter().on('a[href]', {
+    element(el) {
+      const before = relTokens(el.getAttribute('rel'))
+      if (!AFFILIATE_HREF.test(el.getAttribute('href') ?? '') && !before.includes('sponsored')) return
+      const after = ['nofollow'].concat(before.filter((t) => t !== 'nofollow' && t !== 'sponsored' && t !== 'ugc'))
+      if (after.join(' ') !== before.join(' ')) el.setAttribute('rel', after.join(' '))
+    },
+  }).transform(response)
+}
+
 function applyPlan(p: PagePlan, response: Response): Response {
   let priorityDone = !p.prioritySrc
   let heroDone = !p.heroSrc
@@ -2533,6 +2554,7 @@ function applyPlan(p: PagePlan, response: Response): Response {
   rw.on('a[rel]', {
     element(el) {
       const before = relTokens(el.getAttribute('rel'))
+      if (AFFILIATE_HREF.test(el.getAttribute('href') ?? '') || before.includes('sponsored')) return
       const after = before.filter((t) => t !== 'nofollow' && t !== 'ugc')
       if (after.length === before.length) return
       if (after.length) el.setAttribute('rel', after.join(' '))
@@ -3041,7 +3063,7 @@ export default {
       const withToplist = await injectToplist(withWidget, request, env)
       // The edge SEO fixes, after the toplist is in the page (its links and
       // images are fixed too) and before the mirror, robots and beacon passes.
-      const withFixes = await fixPage(withToplist, request, env)
+      const withFixes = await fixPage(partnerRel(withToplist), request, env)
       const withMirror = (env.SUBDOMAIN_HOST && env.SUBDOMAIN_SLUG)
         ? injectSubdomainMirrorMeta(withFixes, url, env)
         : withFixes
