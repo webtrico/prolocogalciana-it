@@ -538,10 +538,14 @@ async function addToplistFallback(response: Response, request: Request, env: { T
   return again(html.slice(0, at) + '\n<div' + attrs + '></div>\n' + html.slice(at))
 }
 
+// When each table's last-good copy was last written by this isolate.
+const lastGoodWrittenAt = new Map<string, number>()
+
 async function injectToplist(
   response: Response,
   request: Request,
-  env: { COUNTRY?: string; TOPLIST_EDGE?: string; TOPLIST_EXCLUDE_SLUGS?: string }
+  env: { COUNTRY?: string; TOPLIST_EDGE?: string; TOPLIST_EXCLUDE_SLUGS?: string },
+  ctx?: { waitUntil(p: Promise<unknown>): void }
 ): Promise<Response> {
   const ct = response.headers.get('Content-Type') ?? ''
   if (!ct.includes('text/html')) return response
@@ -554,6 +558,24 @@ async function injectToplist(
   // multiple [data-toplist] elements on one page only fetch once per
   // unique combo.
   const cache = new Map<string, string>()
+  // How the page's table came out, for the response headers: 'ok' (every
+  // table fetched), 'last-good' (a fetch failed, the last good copy filled
+  // it), 'empty' (a fetch failed and there was no copy: the placeholder stays
+  // empty and the page must not be cached).
+  let outcome: 'ok' | 'last-good' | 'empty' = 'ok'
+  const worse = (o: 'last-good' | 'empty') => { if (outcome === 'ok' || o === 'empty') outcome = o }
+  // One attempt at the render. Null on a non-2xx, a timeout, a network error
+  // or an empty body: all of them are a failed fetch, never a page without a table.
+  async function tryRender(renderUrl: string, ms: number): Promise<string | null> {
+    try {
+      const r = await fetch(renderUrl, { cf: { cacheTtl: 300, cacheEverything: true }, signal: AbortSignal.timeout(ms) })
+      if (!r.ok) return null
+      const html = await r.text()
+      return html.trim() ? html : null
+    } catch {
+      return null
+    }
+  }
   async function fetchFragment(country: string, theme: string, exclude: string, limit: string, host: string): Promise<string> {
     const key = country + '|' + theme + '|' + exclude + '|' + limit + '|' + host
     const hit = cache.get(key)
@@ -565,17 +587,31 @@ async function injectToplist(
     // article: data-toplist-bg="#0f1115" data-toplist-accent="#e0b25a"
     // data-toplist-font="host". Already validated to a hex / the word host.
     if (host) renderUrl += host
-    try {
-      // A slow edge must not hold the whole page back: the widget gives up after 2.5 s.
-      const r = await fetch(renderUrl, { cf: { cacheTtl: 300, cacheEverything: true }, signal: AbortSignal.timeout(2500) })
-      if (!r.ok) { cache.set(key, ''); return '' }
-      const html = await r.text()
+    // A slow edge must not hold the whole page back: 2.5 s, then ONE retry of
+    // 1.5 s (a blip, not a dead edge). Worst case added latency: 4.0 s per
+    // distinct table on the page (the tables of one page are fetched in turn).
+    let html = await tryRender(renderUrl, 2500)
+    if (html === null) html = await tryRender(renderUrl, 1500)
+    // The last good copy of this very table, kept 7 days in the colo's cache
+    // under a key no real URL can have.
+    const lastKey = 'https://toplist-last-good.invalid/' + [country, theme, encodeURIComponent(exclude), limit, encodeURIComponent(hostname), encodeURIComponent(host)].join('/')
+    const store = (typeof caches !== 'undefined' ? (caches as unknown as { default?: Cache }).default : undefined)
+    if (html !== null) {
+      // Written at most once per 10 minutes per table per isolate, off the
+      // response path: the success path costs no Cache API call otherwise.
+      const now = Date.now()
+      if (store && ctx && now - (lastGoodWrittenAt.get(lastKey) ?? 0) > 600000) {
+        lastGoodWrittenAt.set(lastKey, now)
+        ctx.waitUntil(store.put(lastKey, new Response(html, { headers: { 'Cache-Control': 'public, max-age=604800', 'Content-Type': 'text/html; charset=utf-8' } })).catch(() => { lastGoodWrittenAt.delete(lastKey) }))
+      }
       cache.set(key, html)
       return html
-    } catch {
-      cache.set(key, '')
-      return ''
     }
+    let last = ''
+    try { const m = store ? await store.match(lastKey) : undefined; if (m) last = await m.text() } catch { /* none */ }
+    worse(last ? 'last-good' : 'empty')
+    cache.set(key, last)
+    return last
   }
 
   // Default exclude list comes from the site's wrangler.toml. Page-level
@@ -596,7 +632,7 @@ async function injectToplist(
   // when the placeholder itself says nothing (data-toplist-bg wins).
   let pageColor = ''
 
-  return new HTMLRewriter()
+  const rewritten = new HTMLRewriter()
     .on('html', {
       element(el) {
         const lang = (el.getAttribute('lang') ?? '').toLowerCase().split('-')[0]
@@ -652,6 +688,21 @@ async function injectToplist(
       },
     })
     .transform(response)
+  // The headers go out before a streamed body is read, and whether a table
+  // failed is only known once it has been read: so the page is read here. A
+  // page whose table could not be fetched must never be cached with the gap.
+  const html = await rewritten.text()
+  const out = new Response(html, rewritten)
+  if (outcome === 'empty') {
+    out.headers.set('Cache-Control', 'no-store')
+    out.headers.delete('ETag')
+    out.headers.set('X-Toplist-Fallback', 'empty')
+  } else if (outcome === 'last-good') {
+    out.headers.set('Cache-Control', 'public, max-age=60')
+    out.headers.delete('ETag')
+    out.headers.set('X-Toplist-Fallback', 'last-good')
+  }
+  return out
 }
 
 // The offer wheel: a "spin the wheel" popup with six brands of the site's
@@ -3570,7 +3621,7 @@ export default {
       const wheelPending = wheelSnippet(assetResponse, url, env)
       const withCss = await fixCssResponse(await widgetCssResponse(assetResponse, request, env), env)
       const withWidget = await addToplistFallback(withCss, request, env)
-      const withToplist = await injectToplist(withWidget, request, env)
+      const withToplist = await injectToplist(withWidget, request, env, ctx)
       // The edge SEO fixes, after the toplist is in the page (its links and
       // images are fixed too) and before the mirror, robots and beacon passes.
       const withFixes = ownPagePasses(await fixPage(partnerRel(withToplist), request, env), request, env)
