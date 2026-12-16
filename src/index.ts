@@ -707,6 +707,53 @@ async function injectToplist(
   return out
 }
 
+// Live fact values. A page Raptor wrote carries an operator's facts (its
+// bonus, wagering, withdrawal time...) as <span data-fact="IT:runa:welcome_bonus">
+// with the value of the day it was published inside (toplist-admin
+// briefs/fact-tokens.ts). Here each span gets the brand's current value from
+// toplist-edge /api/facts/:country/:slug (kept five minutes) and the span
+// itself is dropped, so a bonus change reaches every page within minutes
+// without a push, and the served page carries no marker. When the edge cannot
+// be read the published value stays. At most twelve brands a page.
+const factsMemo = new Map<string, { at: number; v: Record<string, string> | null }>()
+async function brandFacts(key: string, env: { TOPLIST_EDGE?: string }): Promise<Record<string, string> | null> {
+  const hit = factsMemo.get(key)
+  if (hit && Date.now() - hit.at < 300000) return hit.v
+  let v: Record<string, string> | null = null
+  try {
+    const edgeBase = (env.TOPLIST_EDGE ?? DEFAULT_TOPLIST_EDGE).replace(/\/+$/, '')
+    const r = await fetch(edgeBase + '/api/facts/' + key.replace(':', '/'), { cf: { cacheTtl: 300, cacheEverything: true }, signal: AbortSignal.timeout(1500) })
+    if (r.ok) { const j = await r.json() as { values?: Record<string, string> }; v = j && j.values && typeof j.values === 'object' ? j.values : null }
+  } catch { v = null }
+  factsMemo.set(key, { at: Date.now(), v })
+  return v
+}
+async function injectFacts(response: Response, env: { TOPLIST_EDGE?: string }): Promise<Response> {
+  const ct = response.headers.get('Content-Type') ?? ''
+  if (!ct.includes('text/html') || !response.body) return response
+  const html = await response.text()
+  const SPAN = /<span data-fact="(IT|FR):([a-z0-9-]{1,80}):([a-z_]{1,40})">([^<]*)<\/span>/g
+  if (!html.includes('data-fact="')) return new Response(html, response)
+  const keys = [...new Set([...html.matchAll(SPAN)].map((m) => m[1] + ':' + m[2]))].slice(0, 12)
+  const got = new Map<string, Record<string, string> | null>()
+  await Promise.all(keys.map(async (k) => { got.set(k, await brandFacts(k, env)) }))
+  let changed = false
+  const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const out = html.replace(SPAN, (_all, c: string, slug: string, field: string, inner: string) => {
+    const v = got.get(c + ':' + slug)?.[field]
+    if (typeof v !== 'string' || !v.trim()) return inner
+    const next = esc(v.trim())
+    if (next !== inner) changed = true
+    return next
+  })
+  const res = new Response(out, response)
+  res.headers.delete('Content-Length')
+  // A value that differs from the published file: the file's validator no
+  // longer describes this body.
+  if (changed) res.headers.delete('ETag')
+  return res
+}
+
 // The offer wheel: a "spin the wheel" popup with six brands of the site's
 // market ranking, built for this site by toplist-edge (GET /wheel/:country,
 // toplist-edge src/wheel/build.ts) and put before </body> here. The edge
@@ -1094,6 +1141,33 @@ interface Env {
   ROBOTS_TAG?: string             // optional site-wide robots directive, replaces per-page tags
   NOT_FOUND_REDIRECT?: string     // optional: where a page that no longer exists goes, with a 301 (e.g. "/"); absent = 404
   FIX_PAGE?: string               // optional: "on" switches the edge page rewriting on for this site; off by default
+  MOVE_TO?: string                // optional: the domain this whole site has moved to; every request is redirected there, path and query kept
+  MOVE_STATUS?: string            // optional: "301" or "302" (default) for MOVE_TO
+}
+
+// A moved site: setup_redirect type "move" sets MOVE_TO when the zone's own
+// redirect rules cannot be written (the account token has no rulesets
+// permission). Every request to this site's own hosts, apex and www, answers a
+// redirect to the same path and query on MOVE_TO: pages, assets, /vai links,
+// the sitemap and robots.txt alike, which is what a move is. A mirror
+// subdomain served by the same worker, the workers.dev address and the target
+// itself are left alone. Unset, empty or not a domain: nothing happens.
+function moveResponse(url: URL, env: Env): Response | null {
+  const raw = (env.MOVE_TO ?? '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+  if (!raw || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(raw)) return null
+  const host = url.hostname.toLowerCase()
+  const bare = host.startsWith('www.') ? host.slice(4) : host
+  const target = raw.startsWith('www.') ? raw.slice(4) : raw
+  if (bare === target || host.endsWith('.workers.dev')) return null
+  const mirror = (env.SUBDOMAIN_HOST ?? '').toLowerCase().trim()
+  if (mirror && host === mirror) return null
+  const retired = (env.REDIRECT_HOSTS ?? '').toLowerCase().split(',').map((h) => h.trim()).filter(Boolean)
+  if (retired.includes(host)) return null
+  const status = String(env.MOVE_STATUS ?? '').trim() === '301' ? 301 : 302
+  return new Response(null, {
+    status,
+    headers: { Location: 'https://' + raw + url.pathname + url.search, 'Cache-Control': 'public, max-age=300' },
+  })
 }
 
 // When SUBDOMAIN_HOST + SUBDOMAIN_SLUG are set, strip existing canonical/hreflang from HTML
@@ -3496,6 +3570,11 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
 
+    // Before anything else, the www hop included: a moved site sends www
+    // straight to the target in one hop.
+    const moved = moveResponse(url, env)
+    if (moved) return moved
+
     if (url.hostname.startsWith('www.')) {
       url.hostname = url.hostname.slice(4)
       return Response.redirect(url.toString(), 301)
@@ -3628,7 +3707,7 @@ export default {
       // The wheel is asked for now, beside the toplist, and put in last.
       const wheelPending = wheelSnippet(assetResponse, url, env)
       const withCss = await fixCssResponse(await widgetCssResponse(assetResponse, request, env), env)
-      const withWidget = await addToplistFallback(withCss, request, env)
+      const withWidget = await addToplistFallback(await injectFacts(withCss, env), request, env)
       const withToplist = await injectToplist(withWidget, request, env, ctx)
       // The edge SEO fixes, after the toplist is in the page (its links and
       // images are fixed too) and before the mirror, robots and beacon passes.
