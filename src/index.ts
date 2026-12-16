@@ -413,9 +413,10 @@ function injectBeacon(response: Response, url: URL, env: { TOPLIST_ADMIN?: strin
 // toplist-edge so this site's HTML doesn't fingerprint with sibling sites.
 // The site's own toplist settings, set by anyone on the team on Raptor's site
 // page or with the site_toplist tool, and served by toplist-edge /site/:host:
-// mode (auto: the rules below; on: every gambling page, one-brand pages too;
-// off: no automatic toplist), the look (theme, bg, accent, font, limit), and
-// the site's group in the one-brand test (ab: toplist or none). Kept five
+// mode (auto: the rules below; on: every gambling page; off: no automatic
+// toplist; always off for a one-brand site, which the edge knows), the look
+// (theme, bg, accent, font, limit), and the site's group in the ended
+// one-brand test (ab, no longer read: no group shows a table). Kept five
 // minutes in the isolate and at the edge; when it cannot be read the automatic
 // rules apply, so a slow edge never changes what a page shows.
 interface SiteToplist { mode?: string; theme?: string; bg?: string; accent?: string; font?: string; limit?: string; ab?: string | null }
@@ -487,10 +488,12 @@ async function pageLook(html: string, url: URL, env: { ASSETS?: Fetcher }): Prom
 // site about restaurants or Montessori is never given a casino list.
 //
 // A page about one brand (a monobrand or a brand mirror: every affiliate link
-// goes to the same brand, or its schema is about a Brand) gets it only when
-// its site is in the shown group of the one-brand test, or the site is
-// switched on. Off for a page with <meta name="toplist" content="off">, for a
-// site switched off on Raptor, and for a site with TOPLIST_FALLBACK=off.
+// goes to the same brand, or its schema is about a Brand) never gets it: the
+// owner's rule is that one-brand sites carry only their brand's link. The
+// edge says the same for the whole site (mode off for a one-brand site), so a
+// worker built before this rule follows it too. Off as well for a page with
+// <meta name="toplist" content="off">, for a site switched off on Raptor, and
+// for a site with TOPLIST_FALLBACK=off.
 const GAMBLING_WORDS = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|betting|slot\w*|bonus|paris sportifs?|jeux d'argent|giochi|roulette|blackjack|poker)\b/gi
 const GAMBLING_CORE = /\b(casin[oò]s?|scommess\w*|bookmaker\w*|paris sportifs?)\b/i
 function gamblingPage(html: string): boolean {
@@ -521,7 +524,7 @@ async function addToplistFallback(response: Response, request: Request, env: { T
   if (cfg?.mode === 'off') return again(html)
   const slugs = new Set(Array.from(html.matchAll(/href=["'](?:https?:\/\/[^"'\/]+)?\/(?:vai|go|aller)\/([a-z0-9][a-z0-9-]*)/gi), (m) => m[1].toLowerCase()))
   const oneBrand = slugs.size === 1 || /"about"\s*:\s*\{\s*"@type"\s*:\s*"Brand"/.test(html)
-  if (oneBrand && cfg?.mode !== 'on' && cfg?.ab !== 'toplist') return again(html)
+  if (oneBrand) return again(html)
   // The look: what the site set on Raptor wins; otherwise the page's own.
   const look = await pageLook(html, url, env)
   const theme = cfg?.theme || look.theme || ''
@@ -533,7 +536,6 @@ async function addToplistFallback(response: Response, request: Request, env: { T
   if (accent) attrs += ' data-toplist-accent="#' + accent + '"'
   attrs += ' data-toplist-font="host"'
   if (cfg?.limit) attrs += ' data-toplist-limit="' + cfg.limit + '"'
-  if (oneBrand) attrs += ' data-toplist-ab="toplist"'
   const at = h1 + pEnd + html.slice(h1 + pEnd).indexOf('>') + 1
   return again(html.slice(0, at) + '\n<div' + attrs + '></div>\n' + html.slice(at))
 }
@@ -831,7 +833,16 @@ async function handleCloak(
   // wrong country's affiliate URL. (Template string: no backticks here.)
   const country = cloakPrefix === '/vai/' ? 'IT' : cloakPrefix === '/aller/' ? 'FR' : detectCountry(env, url.hostname)
   const edgeBase = (env.TOPLIST_EDGE ?? DEFAULT_TOPLIST_EDGE).replace(/\/+$/, '')
-  const lookup = `${edgeBase}/api/brand/${country}/${slug}`
+  // A click from the offer wheel carries the wheel's key: it is recorded on
+  // the wheel's own channel, never as a click of the ranking table, and goes
+  // to the brand the wheel shows.
+  const fromWheel = url.searchParams.get(wheelParam(url.hostname)) === '1'
+  // The page's own links name this site (?host=): on a one-brand site the
+  // edge sends every one of them to the site's own brand, or to the market's
+  // number one while that brand has no deal (toplist-edge /api/brand). The
+  // wheel's never do. An edge from before the rule ignores the parameter.
+  const siteHost = url.hostname.toLowerCase().replace(/^www\./, '')
+  const lookup = `${edgeBase}/api/brand/${country}/${slug}` + (fromWheel ? '' : '?host=' + encodeURIComponent(siteHost))
 
   let brandRes: Response
   try {
@@ -887,9 +898,6 @@ async function handleCloak(
   // Now every click is logged and carries its verdict. Recording a bot as a bot
   // beats not recording it: the raw count stays auditable, and "no clicks" and
   // "all of them automated" stop looking identical.
-  // A click from the offer wheel carries the wheel's key: it is recorded on
-  // the wheel's own channel, never as a click of the ranking table.
-  const fromWheel = url.searchParams.get(wheelParam(url.hostname)) === '1'
   ctx.waitUntil(logClick(edgeBase, request, url, country, clickedSlug, isBotRequest(request), fromWheel))
 
   return new Response(null, {
