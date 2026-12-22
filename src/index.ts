@@ -28,7 +28,14 @@ const FRENCH_DOMAIN_HINT = /casino|meilleur|jeux|gratuit|bonus|machines|jackpot|
 function detectCountry(env: { COUNTRY?: string }, hostname: string): 'IT' | 'FR' {
   const explicit = (env.COUNTRY ?? '').toUpperCase()
   if (explicit === 'IT' || explicit === 'FR') return explicit
-  return FRENCH_DOMAIN_HINT.test(hostname) ? 'FR' : 'IT'
+  // The ending decides before the words: "casino" and "bonus" are in the
+  // French hint, so an Italian site without COUNTRY (spinbaracasino1.it, 19
+  // December) was read as French, its own brand was not in the French list,
+  // and every /vai/ link fell back to the French number one.
+  const host = hostname.toLowerCase()
+  if (/.it$/.test(host)) return 'IT'
+  if (/.fr$/.test(host)) return 'FR'
+  return FRENCH_DOMAIN_HINT.test(host) ? 'FR' : 'IT'
 }
 
 // FNV-1a → LCG → 6-char alphanum suffix. Same algorithm as
@@ -546,7 +553,7 @@ const lastGoodWrittenAt = new Map<string, number>()
 async function injectToplist(
   response: Response,
   request: Request,
-  env: { COUNTRY?: string; TOPLIST_EDGE?: string; TOPLIST_EXCLUDE_SLUGS?: string },
+  env: { COUNTRY?: string; TOPLIST_EDGE?: string; TOPLIST_EXCLUDE_SLUGS?: string; AUDIENCE_KEY?: string },
   ctx?: { waitUntil(p: Promise<unknown>): void }
 ): Promise<Response> {
   const ct = response.headers.get('Content-Type') ?? ''
@@ -555,6 +562,14 @@ async function injectToplist(
   const url = new URL(request.url)
   const hostname = url.hostname
   const edgeBase = (env.TOPLIST_EDGE ?? DEFAULT_TOPLIST_EDGE).replace(/\/+$/, '')
+
+  // Which list this visitor gets. Decided here, on the real request, and
+  // proved to /render with a signed token (audience.ts). '' when the visitor
+  // gets the default list or no AUDIENCE_KEY is set — then nothing below
+  // changes and the page stays publicly cacheable, exactly as today.
+  const nowSec = Math.floor(Date.now() / 1000)
+  const aud = await audienceClass(request, env.AUDIENCE_KEY, nowSec)
+  const aToken = aud.cls === 'targeted' ? await audSignToken(env.AUDIENCE_KEY, nowSec) : ''
 
   // Cache the rendered fragment per (country, theme, exclude, limit) so
   // multiple [data-toplist] elements on one page only fetch once per
@@ -579,12 +594,16 @@ async function injectToplist(
     }
   }
   async function fetchFragment(country: string, theme: string, exclude: string, limit: string, host: string): Promise<string> {
-    const key = country + '|' + theme + '|' + exclude + '|' + limit + '|' + host
+    const key = country + '|' + theme + '|' + exclude + '|' + limit + '|' + host + '|' + (aToken ? 't' : 'd')
     const hit = cache.get(key)
     if (hit !== undefined) return hit
     let renderUrl = `${edgeBase}/render/${country}?domain=${encodeURIComponent(hostname)}&theme=${theme}`
     if (exclude) renderUrl += `&exclude=${encodeURIComponent(exclude)}`
     if (limit) renderUrl += `&limit=${encodeURIComponent(limit)}`
+    // A targeted visitor: ask /render for the targeted list, proven by the
+    // signed token. The token is the same for every targeted visitor that day,
+    // so the edge caches one targeted variant a day, not one per person.
+    if (aToken) renderUrl += `&a=${encodeURIComponent(aToken)}`
     // The page's own colours and type, so the list renders as part of the
     // article: data-toplist-bg="#0f1115" data-toplist-accent="#e0b25a"
     // data-toplist-font="host". Already validated to a hex / the word host.
@@ -596,7 +615,7 @@ async function injectToplist(
     if (html === null) html = await tryRender(renderUrl, 1500)
     // The last good copy of this very table, kept 7 days in the colo's cache
     // under a key no real URL can have.
-    const lastKey = 'https://toplist-last-good.invalid/' + [country, theme, encodeURIComponent(exclude), limit, encodeURIComponent(hostname), encodeURIComponent(host)].join('/')
+    const lastKey = 'https://toplist-last-good.invalid/' + [country, theme, encodeURIComponent(exclude), limit, encodeURIComponent(hostname), encodeURIComponent(host), (aToken ? 't' : 'd')].join('/')
     const store = (typeof caches !== 'undefined' ? (caches as unknown as { default?: Cache }).default : undefined)
     if (html !== null) {
       // Written at most once per 10 minutes per table per isolate, off the
@@ -703,6 +722,16 @@ async function injectToplist(
     out.headers.set('Cache-Control', 'public, max-age=60')
     out.headers.delete('ETag')
     out.headers.set('X-Toplist-Fallback', 'last-good')
+  }
+  // A targeted page is per-visitor: never let a shared cache hold it (so one
+  // visitor's targeted list can't be served to the next), and carry the
+  // search-session flag forward in a cookie, because later views in the
+  // session arrive with a Referer of our own page, not the search engine.
+  if (aToken) {
+    out.headers.set('Cache-Control', 'private, no-store')
+    out.headers.delete('ETag')
+    out.headers.set('X-Toplist-Audience', 't')
+    if (!aud.cookie) { const ck = await audCookie(env.AUDIENCE_KEY, nowSec); if (ck) out.headers.append('Set-Cookie', ck) }
   }
   return out
 }
@@ -1057,6 +1086,63 @@ function isBotRequest(request: Request): boolean {
   return botReason(request) !== null
 }
 
+// ── Targeted toplist audience ───────────────────────────────────────────────
+// Kept in step with toplist-edge/src/audience.ts: same HMAC messages, token
+// shape and cookie name, so a token this worker signs verifies there. Some
+// casinos are shown to everybody (the default list, what a crawler or a
+// competitor sees); others only to a genuine phone visitor arriving from
+// search (the targeted list). This worker decides on the real request and
+// proves the choice to /render with a signed token; a competitor cannot mint
+// one. With no AUDIENCE_KEY set, everyone gets the default list.
+//
+// Strict on purpose, the opposite tradeoff to botReason's: showing the DEFAULT
+// list to a real person costs nothing (still licensed casinos), while showing
+// the TARGETED list to a scraper is the whole failure. So targeted needs a
+// non-bot phone UA AND a search arrival (the signed session cookie, or the
+// Referer on the first view); anything uncertain gets the default.
+const MOBILE_UA = /(?:iphone|android|ipod|iemobile|blackberry|bb10|windows phone|\bmobi\b|mobile safari|opera mini|opera mobi|silk|kindle|webos|palm|samsungbrowser)/i
+const SEARCH_HOST_RE = /(^|\.)(google|bing|duckduckgo|yahoo|ecosia|qwant|startpage|search\.brave|yandex|baidu|seznam|naver|mojeek|lycos)\./i
+const AUD_ENC = new TextEncoder()
+function audDay(nowSec: number): number { return Math.floor(nowSec / 86400) }
+function audB64(buf: ArrayBuffer): string {
+  const b = new Uint8Array(buf); let s = ''
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i])
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+async function audHmac(key: string, msg: string): Promise<string> {
+  const k = await crypto.subtle.importKey('raw', AUD_ENC.encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return audB64(await crypto.subtle.sign('HMAC', k, AUD_ENC.encode(msg))).slice(0, 24)
+}
+async function audSignToken(key: string | undefined, nowSec: number): Promise<string> {
+  if (!key) return ''
+  return 't.' + await audHmac(key, 'aud|t|' + audDay(nowSec))
+}
+async function audCookie(key: string | undefined, nowSec: number): Promise<string> {
+  if (!key) return ''
+  const v = audDay(nowSec) + '.' + await audHmac(key, 'tla|' + audDay(nowSec))
+  return '_tla=' + v + '; Path=/; Max-Age=' + (86400 * 365) + '; SameSite=Lax; Secure; HttpOnly'
+}
+async function audHasCookie(cookieHeader: string | null, key: string | undefined, nowSec: number): Promise<boolean> {
+  if (!key || !cookieHeader) return false
+  const m = cookieHeader.match(/(?:^|;\s*)_tla=([^;]+)/)
+  if (!m) return false
+  const dot = m[1].indexOf('.'); if (dot < 0) return false
+  const sig = m[1].slice(dot + 1)
+  for (let d = audDay(nowSec); d >= audDay(nowSec) - 1; d--) { if (sig === await audHmac(key, 'tla|' + d)) return true }
+  return false
+}
+async function audienceClass(request: Request, key: string | undefined, nowSec: number): Promise<{ cls: 'default' | 'targeted'; cookie: boolean }> {
+  if (!key) return { cls: 'default', cookie: true }
+  if (botReason(request)) return { cls: 'default', cookie: true }
+  const ua = request.headers.get('User-Agent') ?? ''
+  if (!ua || !MOBILE_UA.test(ua)) return { cls: 'default', cookie: true }
+  if (await audHasCookie(request.headers.get('Cookie'), key, nowSec)) return { cls: 'targeted', cookie: true }
+  let rh = ''
+  try { const r = request.headers.get('Referer'); if (r) rh = new URL(r).hostname.toLowerCase() } catch { rh = '' }
+  if (rh && SEARCH_HOST_RE.test(rh)) return { cls: 'targeted', cookie: false }
+  return { cls: 'default', cookie: true }
+}
+
 async function logClick(
   edgeBase: string,
   request: Request,
@@ -1132,6 +1218,7 @@ interface Env {
   TOPLIST_EDGE?: string
   TOPLIST_ADMIN?: string          // admin worker URL for organic beacon
   BEACON_KEY?: string             // set on the worker by Raptor: proves a reported visit came from this site, not from a script
+  AUDIENCE_KEY?: string           // set on the worker by Raptor, same value as on toplist-edge: signs the targeted-toplist token and session cookie. Unset = everyone gets the default list
   TOPLIST_EXCLUDE_SLUGS?: string  // optional comma-separated slugs to omit
   SITEMAP_AUTO?: string           // "off" to disable the dynamic sitemap.xml route
   SISTER_SITE?: string            // optional "FR:foo.fr" → emits hreflang on /brand/:slug
@@ -1152,6 +1239,26 @@ interface Env {
 // the sitemap and robots.txt alike, which is what a move is. A mirror
 // subdomain served by the same worker, the workers.dev address and the target
 // itself are left alone. Unset, empty or not a domain: nothing happens.
+// A go.* host routed to this worker: a short-link host on a domain whose
+// Cloudflare account is not the edge's, so the route could only point here
+// (toplist-admin short-links/provision.ts). Every path on it is the edge's -
+// /:code, /c/..., the embeds - so the request goes straight through, the
+// visitor's hostname in X-Forwarded-Host so the edge builds its links on it,
+// and a redirect comes back to the visitor as it is.
+async function shortHostProxy(request: Request, url: URL, env: Env): Promise<Response> {
+  const edgeBase = (env.TOPLIST_EDGE ?? DEFAULT_TOPLIST_EDGE).replace(/\/+$/, '')
+  const headers = new Headers(request.headers)
+  headers.set('X-Forwarded-Host', url.hostname)
+  headers.delete('Host')
+  const init: RequestInit = { method: request.method, headers, redirect: 'manual' }
+  if (request.method !== 'GET' && request.method !== 'HEAD') init.body = request.body
+  try {
+    return await fetch(edgeBase + url.pathname + url.search, init)
+  } catch {
+    return new Response('Short link unavailable', { status: 502, headers: { 'Cache-Control': 'no-store' } })
+  }
+}
+
 function moveResponse(url: URL, env: Env): Response | null {
   const raw = (env.MOVE_TO ?? '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
   if (!raw || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(raw)) return null
@@ -3569,6 +3676,10 @@ async function fixPage(response: Response, request: Request, env: Env): Promise<
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
+
+    // A go.* short-link host is the edge's, whatever this site does (moved
+    // included): pass it straight through.
+    if (url.hostname.startsWith('go.')) return shortHostProxy(request, url, env)
 
     // Before anything else, the www hop included: a moved site sends www
     // straight to the target in one hop.
